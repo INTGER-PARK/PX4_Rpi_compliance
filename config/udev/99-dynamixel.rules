@@ -1,0 +1,12 @@
+# ROBOTIS U2D2 (FTDI FT232H) -> stable device name /dev/ttyU2D2
+# Install: sudo cp 99-dynamixel.rules /etc/udev/rules.d/
+# Reload : sudo udevadm control --reload-rules && sudo udevadm trigger
+# Then unplug/replug the U2D2.
+#
+# If more than one FT232H device is connected, add ATTRS{serial}=="..." to both
+# rules after checking: udevadm info --attribute-walk --name=/dev/ttyUSB0
+
+ACTION=="add", SUBSYSTEM=="tty", KERNEL=="ttyUSB*", DRIVERS=="ftdi_sio", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6014", SYMLINK+="ttyU2D2", GROUP="dialout", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Reduce FTDI USB-serial latency for the 100 Hz servo loop.
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6014", ATTR{latency_timer}="1"

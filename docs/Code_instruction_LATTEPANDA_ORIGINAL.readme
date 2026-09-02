@@ -1,0 +1,468 @@
+# PX4-Modifying-Lattepanda 코드 안내서
+
+이 디렉터리는 LattePanda에서 ROS 2 Humble을 사용해 PX4 비행제어기와
+통신하고, 사용자 정의 궤적 및 제어 명령을 전달하며, Dynamixel 서보와
+데이터 기록 기능을 실행하기 위한 colcon 워크스페이스이다.
+
+대상 구성은 최신 `PX4-Autopilot`/`PX4-Optimized` 펌웨어, Pixhawk 6X,
+PX4 uXRCE-DDS 통신이다.
+
+## 1. 전체 디렉터리 구성
+
+### `px4_msgs`
+
+PX4 uORB 메시지에 대응하는 ROS 2 메시지 패키지이다.
+
+- `/fmu/in/*` 토픽: LattePanda에서 PX4로 보내는 명령
+- `/fmu/out/*` 토픽: PX4에서 LattePanda로 보내는 상태 및 센서 데이터
+- 최신 `PX4-Autopilot`과 `PX4-Optimized`의 메시지 정의가 반영되어 있다.
+- 기존 LattePanda 사용자 정의 메시지도 삭제하지 않고 보존되어 있다.
+
+동기화 기준과 보존된 메시지 목록은 `PX4_MESSAGE_SYNC.md`를 참고한다.
+
+주의: PX4 펌웨어의 uORB 메시지가 변경되면 이 패키지도 같은 정의로 다시
+동기화하고 전체 워크스페이스를 재빌드해야 한다.
+
+### `px4_ros_com`
+
+PX4와 ROS 2 사이의 주요 C++ 통신 및 사용자 정의 비행 제어 코드이다.
+
+주요 실행 파일:
+
+- `listen_and_speak_ros`
+  - PX4의 토크, 추력, 모터, 위치, 속도, 자세 및 질량중심 데이터를 구독한다.
+  - 계산된 서보 각도를 `servo_angle_cmd`로 보낸다.
+  - 사용자 제어 모드를 `/fmu/in/custom_control_mode`로 전달한다.
+  - 로깅용 데이터를 `data_logging_msg`로 출력한다.
+  - 주요 입력 토픽에는 `/fmu/out/vehicle_torque_setpoint`,
+    `/fmu/out/vehicle_thrust_setpoint`, `/fmu/out/thrust_command`,
+    `/fmu/out/actuator_motors`, `/fmu/out/vehicle_odometry`,
+    `/fmu/out/vehicle_local_position_setpoint`, `/fmu/out/servo_angle`,
+    `/fmu/out/center_of_mass`, `/fmu/out/torque_dhat` 등이 있다.
+
+- `custom_trajectory_generation`
+  - `control_mode_flags[2]`가 켜지면 사용자 궤적을 생성한다.
+  - 현재 기본 궤적은 Lissajous이며, 소스에서 Circle로 변경할 수 있다.
+  - 200 Hz로 위치 및 속도 명령을 발행한다.
+  - 시작과 종료 시 각각 3초 smooth ramp를 적용한다.
+  - 출력 토픽은 `/fmu/in/custom_command_position_mode`와
+    `/fmu/in/custom_command_velocity_mode`이다.
+
+- `sensor_combined_listener`
+  - `/fmu/out/sensor_combined`를 구독하는 센서 통신 확인용 예제이다.
+
+- `vehicle_gps_position_listener`
+  - PX4 GPS 데이터를 구독하는 예제이다.
+
+- `debug_vect_advertiser`
+  - `/fmu/in/debug_vect`로 테스트 데이터를 보내는 예제이다.
+
+- `offboard_control`, `offboard_control_srv`
+  - PX4 Offboard 모드 진입, 이륙 및 위치 setpoint 전달 예제이다.
+  - 실제 기체에서 실행하기 전 명령 좌표와 안전 조건을 반드시 확인한다.
+
+주요 launch 파일:
+
+- `v3_flight_launcher.launch.py`
+  - `listen_and_speak_ros`와 `custom_trajectory_generation`을 함께 실행한다.
+  - 3초 후 `/data_logging_msg` rosbag 기록도 시작한다.
+- `sensor_combined_listener.launch.py`
+  - PX4 센서 수신 예제를 실행한다.
+- `offboard_control_launch.yaml`
+  - C++ Offboard 예제를 실행한다.
+
+### `keyboard_teleop_v3`
+
+키보드 입력으로 `control_mode_flags` 토픽을 발행한다.
+
+플래그 배열:
+
+```text
+[DoB, COM/position, trajectory, payload, L1, reserved]
+```
+
+키:
+
+- `d`: disturbance observer 켜기/끄기
+- `p`: COM/position 모드 켜기/끄기
+- `g`: 사용자 궤적 켜기/끄기
+- `t`: payload 궤적 켜기/끄기
+- `l`: L1 adaptive controller 켜기/끄기
+- `q`: 노드 종료
+
+현재 코드에서 `p`를 켜면 두 개의 15초 타이머가 시작되며, `p`가 계속
+켜져 있으면 `g`가 자동으로 켜진다. payload 자동 활성화 코드는 주석
+처리되어 있으므로 `t`는 자동으로 켜지지 않는다. 화면 안내 문구의
+10초/40초 또는 45초 표기는 실제 15초 타이머와 다르므로 실제 동작은
+타이머 설정값을 기준으로 한다.
+
+### `quadrotor_controller`
+
+Dynamixel 서보를 직접 제어하는 사용자 코드이다.
+
+- `dynamixel_fix`
+  - 기본 장치: `/dev/ttyU2D2`
+  - 통신 속도: 1,000,000 bps
+  - Protocol 2.0
+  - ID 1~4 서보를 position mode로 설정하고 torque를 활성화한다.
+  - `servo_angle_cmd`의 라디안 명령을 Dynamixel tick으로 변환한다.
+  - 실제 서보 위치를 읽어 `servo_angle`로 발행한다.
+  - 종료 시 ID 1~4의 torque를 끈다.
+
+- `dynamixel_reboot`
+  - 지정된 서보의 torque를 끄고 선택적으로 reboot한 후 종료한다.
+  - 기본 ID는 1~5이다.
+  - 장치명, baudrate, protocol, IDs, reboot 여부 및 재시도 횟수를 ROS 2
+    파라미터로 바꿀 수 있다.
+
+`dynamixel_fix`는 `servo_angle_cmd`에 최소 5개 값이 들어온다고 가정한다.
+또한 ID 5 제어 부분은 현재 대부분 주석 처리되어 있으므로 payload 서보를
+사용하려면 ID 5의 설정, 읽기 및 쓰기 코드를 함께 점검해야 한다.
+
+### `DynamixelSDK`
+
+ROBOTIS Dynamixel 장치의 저수준 serial packet 통신 라이브러리이다.
+
+- `dynamixel_sdk`: C++ 통신 라이브러리
+- `dynamixel_sdk_custom_interfaces`: SDK 예제용 ROS 2 인터페이스
+- `dynamixel_sdk_examples`: read/write 사용 예제
+
+### `dynamixel-workbench`
+
+Dynamixel 모델 탐색, ping, ID 변경, baudrate 변경, position/velocity 제어,
+sync/bulk read-write 등에 사용하는 상위 레벨 도구와 예제이다.
+
+### `dynamixel-workbench-msgs`
+
+Dynamixel Workbench가 사용하는 ROS 2 메시지와 서비스 정의이다.
+
+### `px4-offboard`
+
+Python 기반 PX4 Offboard 예제와 RViz 시각화 패키지이다.
+
+- `offboard_control`
+  - `/fmu/out/vehicle_status`를 확인한다.
+  - `/fmu/in/offboard_control_mode`와
+    `/fmu/in/trajectory_setpoint`를 발행한다.
+  - `radius`, `omega`, `altitude` 파라미터로 원형 궤적을 설정한다.
+- `visualizer`
+  - 자세, 로컬 위치 및 trajectory setpoint를 받아 RViz용 pose, velocity,
+    vehicle path 및 setpoint path를 발행한다.
+- `offboard_position_control.launch.py`
+  - control, visualizer 및 RViz를 함께 실행한다.
+- `offboard_hardware_position_control.launch.py`
+  - 하드웨어용 파라미터로 control 노드를 실행한다.
+- `visualize.launch.py`
+  - visualizer와 RViz만 실행한다.
+
+이 패키지는 예제 성격이 강하므로 사용자 정의 `px4_ros_com` 제어기와
+동시에 setpoint를 보내지 않도록 주의한다.
+
+### `cf_bag`
+
+`/data_logging_msg`를 rosbag으로 기록하는 노드이다. 출력 위치는
+`~/rosbags/v3_data_YYYYMMDD_HHMMSS` 형식이다.
+
+현재 구현은 실행한 rosbag 프로세스의 PID를 `recording_pid_`에 저장하지
+않으므로 노드 종료 시 recorder가 자동으로 종료되지 않을 수 있다.
+실험 종료 후 `ros2 bag` 프로세스가 남아 있는지 확인해야 한다.
+
+### `data_logging`
+
+`data_logging/src/data_logging.cpp`가 들어 있지만 현재 `package.xml`과
+`CMakeLists.txt`가 없어 `colcon list` 및 전체 빌드 대상에는 포함되지
+않는다.
+
+### `data_log_bag`
+
+기존 rosbag 데이터와 `metadata.yaml`이 저장된 데이터 디렉터리이다.
+실행 코드 패키지가 아니다.
+
+### `build`, `install`, `log`
+
+colcon이 자동 생성하는 결과 디렉터리이다.
+
+- `build`: 패키지별 중간 빌드 파일
+- `install`: 실행 파일, 라이브러리, 생성된 ROS 2 메시지
+- `log`: 빌드 로그
+
+소스 코드가 아니므로 직접 수정하지 않는다. 소스를 고친 뒤 다시
+빌드하면 내용이 갱신된다.
+
+### `third_party`
+
+Dynamixel 관련 외부 코드 사본이 들어 있는 디렉터리이다. 현재 colcon이
+인식하는 실제 패키지는 워크스페이스 상위의 `DynamixelSDK`,
+`dynamixel-workbench`, `dynamixel-workbench-msgs`이다. 같은 코드를 두
+위치에서 동시에 수정하지 않도록 주의한다.
+
+## 2. 빌드 방법
+
+새 터미널에서 다음 순서로 실행한다.
+
+```bash
+source /opt/ros/humble/setup.bash
+cd /home/parkjeongsu/PX4-Modifying-Lattepanda
+colcon build --event-handlers console_cohesion+
+source install/setup.bash
+```
+
+현재 검증된 전체 빌드 결과는 12개 패키지 성공이다. ROS Humble에 설치된
+`dynamixel_sdk`를 이 워크스페이스 버전이 override한다는 경고가 나올 수
+있지만 현재 빌드는 정상 완료된다.
+
+메시지만 다시 생성하려면:
+
+```bash
+colcon build --packages-select px4_msgs --cmake-clean-cache
+source install/setup.bash
+```
+
+메시지와 PX4 통신 코드를 함께 다시 빌드하려면:
+
+```bash
+colcon build --packages-select px4_msgs px4_ros_com
+source install/setup.bash
+```
+
+## 3. 기본 실행 예시
+
+PX4와 ROS 2가 통신하려면 Pixhawk에서 uXRCE-DDS client가 실행되고,
+LattePanda에서 agent가 실행되어야 한다. UDP 8888을 사용하는 예:
+
+```bash
+MicroXRCEAgent udp4 -p 8888
+```
+
+설치된 워크스페이스를 source한 다음 사용자 비행 노드를 실행한다.
+
+```bash
+ros2 launch px4_ros_com v3_flight_launcher.launch.py
+```
+
+다른 터미널에서 키보드 제어기를 실행한다.
+
+```bash
+source /opt/ros/humble/setup.bash
+cd /home/parkjeongsu/PX4-Modifying-Lattepanda
+source install/setup.bash
+ros2 run keyboard_teleop_v3 keyboard_teleop_node
+```
+
+Dynamixel 제어:
+
+```bash
+ros2 run quadrotor_controller dynamixel_fix
+```
+
+Dynamixel torque-off 및 reboot:
+
+```bash
+ros2 run quadrotor_controller dynamixel_reboot
+```
+
+예를 들어 ID 1~4를 torque-off만 하고 reboot하지 않으려면:
+
+```bash
+ros2 run quadrotor_controller dynamixel_reboot --ros-args \
+  -p ids:="[1, 2, 3, 4]" -p reboot:=false
+```
+
+## 4. 상태 확인 명령
+
+```bash
+ros2 node list
+ros2 topic list
+ros2 topic echo /control_mode_flags
+ros2 topic echo /fmu/out/vehicle_status
+ros2 topic echo /servo_angle
+ros2 topic hz /data_logging_msg
+```
+
+PX4 메시지 통신이 되지 않으면 다음을 순서대로 확인한다.
+
+1. Pixhawk의 uXRCE-DDS client 실행 여부
+2. LattePanda의 Micro XRCE-DDS Agent 실행 여부와 UDP 포트
+3. ROS_DOMAIN_ID가 양쪽 구성과 맞는지
+4. `source install/setup.bash` 실행 여부
+5. LattePanda `px4_msgs`와 FC 펌웨어 메시지 정의의 일치 여부
+
+## 5. 실제 기체 사용 전 안전 확인
+
+- 프로펠러를 제거한 상태에서 통신과 actuator 방향을 먼저 검증한다.
+- Offboard 및 사용자 궤적 노드를 동시에 여러 개 실행하지 않는다.
+- `/fmu/in/*` 토픽에 둘 이상의 노드가 같은 명령을 보내지 않는지 확인한다.
+- `servo_angle_cmd` 배열 크기와 각도 제한을 확인한다.
+- Dynamixel 장치명, baudrate, protocol 및 ID를 실제 배선과 맞춘다.
+- PX4의 arming check, failsafe, kill switch 및 RC takeover를 비활성화하지 않는다.
+- NED 좌표계에서 z축 위쪽 명령이 음수라는 점을 확인한다.
+- 첫 시험은 낮은 추력, 제한된 공간 및 즉시 정지 가능한 조건에서 수행한다.
+
+## 6. 이번 동기화 범위
+
+이 워크스페이스의 `px4_msgs`는 최신 `PX4-Autopilot` 및
+`PX4-Optimized`와 동기화되어 있고 기존 사용자 정의 메시지는 보존되어
+있다. 전체 `colcon build`도 성공했다.
+
+Optitrack/motion-capture 연동은 현재 동기화 작업 범위에 포함하지 않았으며,
+이 문서에서도 활성화된 것으로 가정하지 않는다.
+
+## 7. Raspberry Pi로 이전할 때 수정 및 확인할 사항
+
+이 워크스페이스의 소스에서는 x86 전용 명령어, AVX 또는 LattePanda
+전용 API가 발견되지 않았다. 따라서 ROS 2와 필요한 의존성을 설치할 수
+있는 64-bit Raspberry Pi 환경이라면 핵심 PX4 통신 및 제어 코드는 대부분
+사용할 수 있다. 다만 다음 사항은 이전 전에 반드시 처리해야 한다.
+
+### 7.1 ARM64 환경에서 전체 재빌드
+
+현재 `build`, `install`, `log`에는 이 컴퓨터의 x86-64 빌드 결과가
+포함되어 있다. 이 결과물은 Raspberry Pi의 ARM64 환경에서 실행할 수
+없으므로 Raspberry Pi에는 소스 디렉터리만 복사하고 현지에서 다시
+빌드한다.
+
+```bash
+source /opt/ros/humble/setup.bash
+cd ~/PX4-Modifying-Lattepanda
+colcon build --event-handlers console_cohesion+
+source install/setup.bash
+```
+
+권장 환경:
+
+- 64-bit Ubuntu
+- Raspberry Pi 5 8 GB 권장
+- Raspberry Pi 4를 사용한다면 4 GB 이상 권장
+- microSD보다 USB SSD 또는 NVMe 저장장치 권장
+- 충분한 전원 공급과 CPU 냉각 필요
+
+### 7.2 Dynamixel 장치명 수정
+
+`quadrotor_controller/src/dynamixel_fix.cpp`에는 다음 장치명이
+하드코딩되어 있다.
+
+```cpp
+#define DEVICENAME "/dev/ttyU2D2"
+```
+
+Raspberry Pi에서는 U2D2가 일반적으로 `/dev/ttyUSB0`, `/dev/ttyACM0`
+또는 `/dev/serial/by-id/...` 형식으로 인식될 수 있다. 실제 장치명은
+다음 명령으로 확인한다.
+
+```bash
+ls -l /dev/serial/by-id/
+ls -l /dev/ttyUSB*
+ls -l /dev/ttyACM*
+```
+
+단순히 장치명을 교체할 수도 있지만, 권장 수정은 `dynamixel_fix`도
+`dynamixel_reboot`처럼 `device_name` ROS 2 파라미터를 사용하게 만드는
+것이다. 재부팅 또는 USB 연결 순서에 따라 번호가 바뀌지 않도록
+`/dev/serial/by-id/...` 경로를 사용하는 것이 가장 안전하다.
+
+`dynamixel_reboot`는 이미 다음과 같이 장치명을 바꿀 수 있다.
+
+```bash
+ros2 run quadrotor_controller dynamixel_reboot --ros-args \
+  -p device_name:="/dev/serial/by-id/실제_U2D2_장치"
+```
+
+### 7.3 Serial 장치 권한 설정
+
+Raspberry Pi 사용자가 USB serial 장치에 접근할 수 있도록 `dialout`
+그룹에 추가한다.
+
+```bash
+sudo usermod -aG dialout "$USER"
+```
+
+설정 후 로그아웃하고 다시 로그인하거나 재부팅해야 한다. 실기체 운용
+시에는 U2D2와 Pixhawk 각각에 대해 고정된 udev 규칙을 사용하는 것이
+권장된다.
+
+### 7.4 PX4 DDS Agent 설치 및 연결 방식 확인
+
+Raspberry Pi ARM64용 Micro XRCE-DDS Agent를 별도로 설치하거나 소스에서
+빌드해야 한다. 기존 x86 실행 파일은 복사해서 사용할 수 없다.
+
+UDP 연결을 사용할 경우:
+
+```bash
+MicroXRCEAgent udp4 -p 8888
+```
+
+Pixhawk를 USB 또는 UART serial로 직접 연결할 경우에는 실제 장치명과
+baudrate를 지정해야 한다. Raspberry Pi GPIO UART를 사용하는 경우
+Bluetooth와 console이 같은 UART를 점유하지 않는지 확인하고, 필요한
+경우 `raspi-config` 및 boot 설정에서 serial console을 해제해야 한다.
+
+다음 항목도 PX4와 Raspberry Pi에서 동일해야 한다.
+
+- DDS UDP 또는 serial 연결 방식
+- UDP 포트
+- `ROS_DOMAIN_ID`
+- PX4 펌웨어와 `px4_msgs` 메시지 정의
+
+### 7.5 ROS 2 및 패키지 의존성
+
+Raspberry Pi에 다음 의존성이 ARM64용으로 설치되어야 한다.
+
+- ROS 2 Humble의 `rclcpp`, `rclpy`, `rosidl` 및 launch 패키지
+- Eigen3
+- NumPy
+- rosbag2와 storage plugin
+- RViz2를 사용할 경우 OpenGL 및 데스크톱 환경
+- Micro XRCE-DDS Agent
+
+의존성 설치 후 워크스페이스 루트에서 다음 명령으로 누락된 패키지를
+확인할 수 있다.
+
+```bash
+rosdep update
+rosdep install --from-paths . --ignore-src -r -y
+```
+
+### 7.6 RViz 및 rosbag 성능
+
+`px4-offboard`의 RViz 시각화는 Raspberry Pi에서 GPU와 메모리를 많이
+사용할 수 있다. 실제 비행 중에는 필요한 제어 노드만 실행하고 RViz는
+별도의 컴퓨터에서 실행하는 것이 권장된다.
+
+`/data_logging_msg`를 높은 주기로 rosbag에 기록하면 CPU 및 저장장치
+부하가 증가할 수 있다. 비행 전에 다음을 확인한다.
+
+- 메시지 발행 주기
+- rosbag 기록 속도와 파일 크기
+- 저장장치의 지속 쓰기 성능
+- 기록 중 CPU 사용률과 온도
+- 디스크 여유 공간
+
+### 7.7 Flow Deck과 카메라
+
+Flow Deck과 카메라 드라이버는 Pixhawk의 PX4 펌웨어에서 동작하므로
+LattePanda를 Raspberry Pi로 교체하는 것 자체로 비활성화되지는 않는다.
+다만 Raspberry Pi에서 해당 데이터를 사용하려면 필요한 `/fmu/out/*`
+토픽이 DDS로 노출되고 있는지 확인해야 한다.
+
+### 7.8 현재 코드에서 함께 점검할 부분
+
+- `dynamixel_fix`의 장치명을 ROS 2 파라미터로 변경
+- `servo_angle_cmd`에 항상 5개 이상의 값이 들어오는지 검사 추가
+- 현재 주석 처리된 Dynamixel ID 5 payload 제어 사용 여부 결정
+- `cf_bag`이 실행한 rosbag PID를 저장하고 종료 시 정상 정지하도록 수정
+- `keyboard_teleop_v3`의 안내 문구와 실제 15초 타이머 값을 일치시킴
+- `p` 입력 후 payload를 자동 활성화할 것인지 결정
+- 실제 비행에서 사용하지 않는 RViz와 예제 노드 자동 실행 제외
+- 여러 노드가 동일한 `/fmu/in/*` setpoint를 동시에 발행하지 않도록 구성
+
+### 7.9 Raspberry Pi 이전 후 검증 순서
+
+1. ARM64 환경에서 전체 `colcon build` 성공 확인
+2. U2D2와 Pixhawk 장치명 및 권한 확인
+3. 프로펠러를 제거한 상태에서 DDS 토픽 송수신 확인
+4. Dynamixel torque-off/reboot 노드부터 시험
+5. 낮은 주기로 서보 한 개씩 방향과 zero 위치 확인
+6. `listen_and_speak_ros`의 입출력 토픽 확인
+7. 키보드 플래그와 사용자 궤적 활성화 확인
+8. rosbag 기록 속도 및 시스템 부하 확인
+9. failsafe와 kill switch를 확인한 뒤 제한된 조건에서 실기체 시험

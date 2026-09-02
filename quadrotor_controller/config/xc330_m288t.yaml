@@ -1,0 +1,40 @@
+/**:
+  ros__parameters:
+    # U2D2 udev 심볼릭 링크
+    device_name: /dev/ttyU2D2
+    baudrate: 1000000
+    protocol_version: 2.0
+
+    # Palletrone tilt servo IDs. ID 5 payload는 기본적으로 비활성화한다.
+    servo_ids: [1, 2, 3, 4]
+    enable_payload: false
+    payload_id: 5
+
+    # 기존 ID 5 payload PID 기능(기본 비활성화)
+    configure_payload_pid: false
+    payload_p_gain: 3000
+    payload_i_gain: 400
+    payload_d_gain: 1000
+
+    # 기존 코드와 동일하게 0 rad = 2048 tick, CCW 증가 방향을 기본으로 한다.
+    # 장착 방향이 반대인 축만 directions 값을 -1로 바꾼다.
+    zero_ticks: [2048, 2048, 2048, 2048]
+    directions: [1, 1, 1, 1]
+
+    # 기존 10 ms 주기와 동일한 100 Hz
+    update_rate_hz: 100.0
+    min_command_rad: -3.141592653589793
+    max_command_rad: 3.141592653589793
+
+    # 기존 servo_angle 토픽의 5원소 형식을 유지한다.
+    publish_array_size: 5
+
+    # 기존 동작을 유지하되, 시작 시 현재 위치를 먼저 latch하여 급격한 점프를 줄인다.
+    torque_on_startup: true
+    torque_off_on_shutdown: true
+    hold_current_on_startup: true
+    set_position_mode: true
+
+    # XC330-M288-T model number 1240 확인
+    strict_model_check: true
+    print_command_ticks: false
